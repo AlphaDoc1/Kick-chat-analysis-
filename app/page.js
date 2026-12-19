@@ -10,7 +10,7 @@ import {
   Tooltip,
   CartesianGrid,
 } from "recharts";
-import { findMatchedKeywords } from "@/lib/keywords";
+import { compileKeywordMatcher } from "@/lib/keywords";
 import { parseSpreadsheetFile, mergeParsedReports } from "@/lib/reportMerge";
 
 function formatDuration(ms) {
@@ -90,15 +90,29 @@ export default function Home() {
   const [vodDataVersion, setVodDataVersion] = useState(0);
   const [vodError, setVodError] = useState("");
   const vodMessagesRef = useRef([]);
+  const vodAggRef = useRef({
+    sig: "",
+    processedIdx: 0,
+    chatters: new Set(),
+    voterMap: new Map(),
+    keywordHits: {},
+    minuteBuckets: new Map(),
+    totalHits: 0,
+    matcher: null,
+  });
   const vodControlRef = useRef({
     runId: 0,
     paused: false,
     stopped: false,
-    workers: [],
+    segments: [],
     totalMs: 0,
     seenIds: new Set(),
     controllers: new Set(),
     lastRenderAt: 0,
+    nextSlotAt: 0,
+    cooldownUntil: 0,
+    slotGapMs: 440,
+    useProxyFallback: false,
   });
 
   // Shared Table Filter
@@ -141,6 +155,16 @@ export default function Home() {
     setLiveNote("");
     setVodStatus("idle");
     vodMessagesRef.current = [];
+    vodAggRef.current = {
+      sig: "",
+      processedIdx: 0,
+      chatters: new Set(),
+      voterMap: new Map(),
+      keywordHits: {},
+      minuteBuckets: new Map(),
+      totalHits: 0,
+      matcher: null,
+    };
     setVodDataVersion((v) => v + 1);
     setVodProgress({ scannedMs: 0, totalMs: 0, msgCount: 0 });
     for (const ctrl of vodControlRef.current.controllers) ctrl.abort();
@@ -148,11 +172,15 @@ export default function Home() {
       runId: vodControlRef.current.runId + 1,
       paused: false,
       stopped: true,
-      workers: [],
+      segments: [],
       totalMs: 0,
       seenIds: new Set(),
       controllers: new Set(),
       lastRenderAt: 0,
+      nextSlotAt: 0,
+      cooldownUntil: 0,
+      slotGapMs: 440,
+      useProxyFallback: false,
     };
 
     try {
@@ -370,54 +398,153 @@ export default function Home() {
     };
   }, [liveStatus, liveSession?.id, liveSession?.channel, ch?.slug]);
 
-  // Parallel 6-worker cursor-based VOD Analysis Loop (scans full stream ~6x-13x faster)
+  // Work-stealing 4-worker slot-paced cursor loop (direct Kick CORS + server fallback)
   const runVodLoop = useCallback(async (vod, runId) => {
     const state = vodControlRef.current;
 
-    async function runWorker(workerIdx) {
-      const w = state.workers[workerIdx];
-      if (!w || w.done) return;
-      if (workerIdx > 0) {
-        await new Promise((r) => setTimeout(r, workerIdx * 90));
+    async function acquireSlot(signal) {
+      while (true) {
+        if (signal.aborted || state.runId !== runId || state.stopped || state.paused) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        const now = Date.now();
+        const startAt = Math.max(now, state.nextSlotAt, state.cooldownUntil);
+        state.nextSlotAt = startAt + state.slotGapMs;
+        const waitMs = startAt - now;
+        if (waitMs <= 0) return;
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, waitMs);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+      }
+    }
+
+    async function fetchOnePage(seg, signal) {
+      const cur = seg.cursor ? String(seg.cursor) : String((seg.endMs + 1000) * 1000);
+
+      if (!state.useProxyFallback) {
+        try {
+          const url = `https://kick.com/api/v2/channels/${encodeURIComponent(
+            vod.channel_id
+          )}/messages?cursor=${encodeURIComponent(cur)}`;
+          const res = await fetch(url, {
+            headers: { Accept: "application/json" },
+            signal,
+          });
+          if (res.status === 429 || res.status >= 500) {
+            return { retry: true, status: res.status };
+          }
+          if (!res.ok) {
+            return { fallback: true };
+          }
+          const json = await res.json();
+          const rawMsgs = Array.isArray(json?.data?.messages) ? json.data.messages : [];
+          let oldestMs = seg.endMs;
+          const mapped = [];
+          for (const m of rawMsgs) {
+            const t = Date.parse(m.created_at);
+            if (Number.isNaN(t)) continue;
+            if (t < oldestMs) oldestMs = t;
+            if (t >= seg.startMs && t < seg.endMs) {
+              mapped.push({
+                id: m.id,
+                u: String(m.sender?.id ?? m.user_id ?? ""),
+                n: m.sender?.username || "unknown",
+                c: m.content || "",
+                t: m.created_at,
+              });
+            }
+          }
+          const nextCur = json?.data?.cursor ? String(json.data.cursor) : null;
+          const done =
+            rawMsgs.length === 0 || oldestMs < seg.startMs || !nextCur || nextCur === cur;
+          return {
+            ok: true,
+            messages: mapped,
+            nextCursor: nextCur || cur,
+            oldestMs: Math.max(seg.startMs, oldestMs),
+            done,
+          };
+        } catch (e) {
+          if (e?.name === "AbortError") throw e;
+          state.useProxyFallback = true;
+        }
       }
 
+      const res = await fetch("/api/vod/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal,
+        body: JSON.stringify({
+          channelId: vod.channel_id,
+          startMs: seg.startMs,
+          endMs: seg.endMs,
+          mode: "cursor",
+          cursor: seg.cursor,
+          maxPages: 1,
+        }),
+      });
+      if (res.status === 502) {
+        return { retry: true, status: 429 };
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "VOD scan error");
+      return {
+        ok: true,
+        messages: data.messages || [],
+        nextCursor: data.nextCursor,
+        oldestMs: data.oldestMs,
+        done: Boolean(data.done),
+      };
+    }
+
+    async function processSegment(seg) {
       let retries = 0;
       while (
         state.runId === runId &&
         !state.stopped &&
         !state.paused &&
-        !w.done
+        !seg.done
       ) {
         const controller = new AbortController();
         state.controllers.add(controller);
 
         try {
-          const res = await fetch("/api/vod/scan", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            signal: controller.signal,
-            body: JSON.stringify({
-              channelId: vod.channel_id,
-              startMs: w.startMs,
-              endMs: w.endMs,
-              mode: "cursor",
-              cursor: w.cursor,
-              maxPages: 5,
-            }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || "VOD scan error");
+          await acquireSlot(controller.signal);
+          let page = await fetchOnePage(seg, controller.signal);
+          if (page.fallback) {
+            state.useProxyFallback = true;
+            page = await fetchOnePage(seg, controller.signal);
+          }
 
-          if (state.runId !== runId || state.stopped || state.paused) {
-            return;
+          if (state.runId !== runId || state.stopped || state.paused) return;
+
+          if (page.retry) {
+            retries += 1;
+            if (retries > 6) {
+              throw new Error(`Kick rate limit persisted (HTTP ${page.status})`);
+            }
+            const delayMs = 2000 * retries;
+            state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + delayMs);
+            state.nextSlotAt = Math.max(state.nextSlotAt, state.cooldownUntil);
+            state.slotGapMs = Math.min(720, state.slotGapMs + 45);
+            setVodError(`Kick rate limit — smoothing pace (${retries}/6)...`);
+            continue;
           }
 
           retries = 0;
+          state.slotGapMs = Math.max(400, state.slotGapMs - 1);
           setVodError("");
 
-          const incoming = data.messages || [];
           let added = false;
-          for (const m of incoming) {
+          for (const m of page.messages) {
             const key = m.id || `${m.u}-${m.t}-${m.c}`;
             if (!state.seenIds.has(key)) {
               state.seenIds.add(key);
@@ -426,16 +553,16 @@ export default function Home() {
             }
           }
 
-          if (data.nextCursor) w.cursor = data.nextCursor;
-          const segTotal = Math.max(1, w.endMs - w.startMs);
-          if (data.done) {
-            w.done = true;
-            w.scannedMs = segTotal;
-          } else if (typeof data.oldestMs === "number") {
-            w.scannedMs = Math.min(segTotal, Math.max(w.scannedMs, w.endMs - data.oldestMs));
+          if (page.nextCursor) seg.cursor = page.nextCursor;
+          const segTotal = Math.max(1, seg.endMs - seg.startMs);
+          if (page.done) {
+            seg.done = true;
+            seg.scannedMs = segTotal;
+          } else if (typeof page.oldestMs === "number") {
+            seg.scannedMs = Math.min(segTotal, Math.max(seg.scannedMs, seg.endMs - page.oldestMs));
           }
 
-          const totalScannedMs = state.workers.reduce((sum, item) => sum + item.scannedMs, 0);
+          const totalScannedMs = state.segments.reduce((sum, item) => sum + item.scannedMs, 0);
           setVodProgress({
             scannedMs: Math.min(state.totalMs, totalScannedMs),
             totalMs: state.totalMs,
@@ -443,43 +570,43 @@ export default function Home() {
           });
 
           const now = Date.now();
-          if (added && (now - state.lastRenderAt >= 1200 || state.workers.every((item) => item.done))) {
+          if (added && (now - state.lastRenderAt >= 1200 || state.segments.every((s) => s.done))) {
             state.lastRenderAt = now;
             setVodDataVersion((v) => v + 1);
           }
-        } catch (e) {
-          if (e?.name === "AbortError" || state.runId !== runId) {
-            return;
-          }
-          if (retries < 5) {
-            retries += 1;
-            const waitSec = Math.min(20, retries * 3);
-            setVodError(`Kick rate limit hit — auto-retrying in ${waitSec}s (${retries}/5)...`);
-            await new Promise((resolve) => {
-              const timer = setTimeout(resolve, waitSec * 1000);
-              controller.signal.addEventListener("abort", () => {
-                clearTimeout(timer);
-                resolve();
-              });
-            });
-            continue;
-          }
-          throw e;
         } finally {
           state.controllers.delete(controller);
         }
       }
     }
 
+    async function runWorker(workerIdx) {
+      if (workerIdx > 0) {
+        await new Promise((r) => setTimeout(r, workerIdx * 110));
+      }
+      while (state.runId === runId && !state.stopped && !state.paused) {
+        const nextSeg = state.segments.find((s) => !s.done && !s.claimed);
+        if (!nextSeg) break;
+        nextSeg.claimed = true;
+        try {
+          await processSegment(nextSeg);
+        } finally {
+          if (!nextSeg.done) nextSeg.claimed = false;
+        }
+      }
+    }
+
+    const workerCount = Math.min(4, Math.max(1, state.segments.length));
     try {
-      await Promise.all(state.workers.map((_, idx) => runWorker(idx)));
+      await Promise.all(Array.from({ length: workerCount }, (_, idx) => runWorker(idx)));
       if (state.runId === runId && !state.stopped && !state.paused) {
         setVodDataVersion((v) => v + 1);
-        if (state.workers.every((w) => w.done)) {
+        if (state.segments.every((s) => s.done)) {
           setVodStatus("done");
         }
       }
     } catch (e) {
+      if (e?.name === "AbortError") return;
       if (state.runId === runId && !state.stopped && !state.paused) {
         state.paused = true;
         for (const ctrl of state.controllers) ctrl.abort();
@@ -501,20 +628,26 @@ export default function Home() {
     const startMs = selectedVod.start_ms;
     const endMs = selectedVod.start_ms + selectedVod.duration_ms + 5000;
     const totalSpan = Math.max(1000, endMs - startMs);
-    const workerCount = selectedVod.duration_ms >= 5 * 60_000 ? 6 : 2;
-    const sliceMs = Math.ceil(totalSpan / workerCount);
+    const segmentCount =
+      selectedVod.duration_ms >= 30 * 60_000
+        ? 16
+        : selectedVod.duration_ms >= 5 * 60_000
+        ? 8
+        : 2;
+    const sliceMs = Math.ceil(totalSpan / segmentCount);
 
-    const workers = [];
-    for (let i = 0; i < workerCount; i++) {
+    const segments = [];
+    for (let i = 0; i < segmentCount; i++) {
       const wStart = startMs + i * sliceMs;
       const wEnd = Math.min(endMs, wStart + sliceMs);
       if (wStart < wEnd) {
-        workers.push({
+        segments.push({
           startMs: wStart,
           endMs: wEnd,
           cursor: null,
           scannedMs: 0,
           done: false,
+          claimed: false,
         });
       }
     }
@@ -522,16 +655,30 @@ export default function Home() {
     const nextRunId = vodControlRef.current.runId + 1;
     setVodError("");
     vodMessagesRef.current = [];
+    vodAggRef.current = {
+      sig: "",
+      processedIdx: 0,
+      chatters: new Set(),
+      voterMap: new Map(),
+      keywordHits: {},
+      minuteBuckets: new Map(),
+      totalHits: 0,
+      matcher: null,
+    };
     setVodDataVersion((v) => v + 1);
     vodControlRef.current = {
       runId: nextRunId,
       paused: false,
       stopped: false,
-      workers,
+      segments,
       totalMs: selectedVod.duration_ms,
       seenIds: new Set(),
       controllers: new Set(),
       lastRenderAt: 0,
+      nextSlotAt: 0,
+      cooldownUntil: 0,
+      slotGapMs: 440,
+      useProxyFallback: false,
     };
     setVodProgress({ scannedMs: 0, totalMs: selectedVod.duration_ms, msgCount: 0 });
     setVodStatus("scanning");
@@ -549,6 +696,9 @@ export default function Home() {
       const nextRunId = vodControlRef.current.runId + 1;
       vodControlRef.current.runId = nextRunId;
       vodControlRef.current.paused = false;
+      for (const seg of vodControlRef.current.segments) {
+        if (!seg.done) seg.claimed = false;
+      }
       setVodError("");
       setVodStatus("scanning");
       runVodLoop(selectedVod, nextRunId);
@@ -574,25 +724,36 @@ export default function Home() {
     };
   }, []);
 
-  // Compute VOD Analytics dynamically from scanned messages + current keywords & matchMode
+  // Incremental O(new_messages) VOD Analytics (never slows down as messages grow)
   const vodAnalytics = useMemo(() => {
-    const chatters = new Set();
-    const voterMap = new Map();
-    const keywordHits = Object.fromEntries(keywords.map((k) => [k, 0]));
-    const minuteBuckets = new Map();
-    let totalHits = 0;
+    const agg = vodAggRef.current;
+    const sig = `${matchMode}:${keywords.join(",")}`;
+    const list = vodMessagesRef.current;
 
-    for (const m of vodMessagesRef.current) {
-      if (m.u) chatters.add(m.u);
-      const matched = findMatchedKeywords(m.c, keywords, matchMode);
+    if (agg.sig !== sig || list.length < agg.processedIdx) {
+      agg.sig = sig;
+      agg.processedIdx = 0;
+      agg.chatters = new Set();
+      agg.voterMap = new Map();
+      agg.keywordHits = Object.fromEntries(keywords.map((k) => [k, 0]));
+      agg.minuteBuckets = new Map();
+      agg.totalHits = 0;
+      agg.matcher = compileKeywordMatcher(keywords, matchMode);
+    }
+
+    const matchFn = agg.matcher || compileKeywordMatcher(keywords, matchMode);
+    for (let i = agg.processedIdx; i < list.length; i++) {
+      const m = list[i];
+      if (m.u) agg.chatters.add(m.u);
+      const matched = matchFn(m.c);
       if (matched.length === 0) continue;
 
-      totalHits += 1;
+      agg.totalHits += 1;
       for (const kw of matched) {
-        keywordHits[kw] = (keywordHits[kw] || 0) + 1;
+        agg.keywordHits[kw] = (agg.keywordHits[kw] || 0) + 1;
       }
 
-      const existing = voterMap.get(m.u);
+      const existing = agg.voterMap.get(m.u);
       if (existing) {
         existing.done_count += 1;
         if (!existing.voted_at || m.t > existing.voted_at) {
@@ -600,7 +761,7 @@ export default function Home() {
         }
         for (const kw of matched) existing.matchedSet.add(kw);
       } else {
-        voterMap.set(m.u, {
+        agg.voterMap.set(m.u, {
           user_id: m.u,
           username: m.n,
           done_count: 1,
@@ -612,11 +773,12 @@ export default function Home() {
       const parsedMs = Date.parse(m.t);
       if (!Number.isNaN(parsedMs)) {
         const minuteKey = Math.floor(parsedMs / 60000) * 60000;
-        minuteBuckets.set(minuteKey, (minuteBuckets.get(minuteKey) || 0) + 1);
+        agg.minuteBuckets.set(minuteKey, (agg.minuteBuckets.get(minuteKey) || 0) + 1);
       }
     }
+    agg.processedIdx = list.length;
 
-    const votes = Array.from(voterMap.values())
+    const votes = Array.from(agg.voterMap.values())
       .map((v) => ({
         user_id: v.user_id,
         username: v.username,
@@ -626,7 +788,7 @@ export default function Home() {
       }))
       .sort((a, b) => b.done_count - a.done_count);
 
-    const chartData = Array.from(minuteBuckets.entries())
+    const chartData = Array.from(agg.minuteBuckets.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([minuteMs, hits]) => ({
         time: formatMinuteBucket(new Date(minuteMs).toISOString()),
@@ -634,11 +796,11 @@ export default function Home() {
       }));
 
     return {
-      chattersCount: chatters.size,
+      chattersCount: agg.chatters.size,
       votersCount: votes.length,
-      totalHits,
+      totalHits: agg.totalHits,
       votes,
-      keywordHits,
+      keywordHits: { ...agg.keywordHits },
       chartData,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
